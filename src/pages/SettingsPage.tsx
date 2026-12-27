@@ -15,7 +15,6 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
     proxyCredentials: boolean;
     adblockEnabled: boolean;
   } | null>(null);
-  const [newAdminPass, setNewAdminPass] = useState('');
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -71,22 +70,6 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to save settings.' });
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleAdminPasswordUpdate = async (e: FormEvent) => {
-    e.preventDefault();
-    setNotice(null);
-    if (newAdminPass.length < 8) {
-      setNotice({ kind: 'err', text: 'New admin password must be at least 8 characters.' });
-      return;
-    }
-    try {
-      await api.updateAdminPassword(newAdminPass);
-      setNewAdminPass('');
-      setNotice({ kind: 'ok', text: 'Admin password hash updated.' });
-    } catch (err) {
-      setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to update admin password.' });
     }
   };
 
@@ -282,52 +265,40 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
         </div>
       </form>
 
-      {/* Admin Password Update */}
+      {/* Admin Security */}
       <section className="rounded-lg border border-slate-800/80 bg-[#0D1526] p-6">
         <h3 className="text-sm font-semibold text-white">Dashboard Admin Security</h3>
-        {envOverrides?.adminSecret ? (
-          <p className="mt-2 text-xs text-slate-400">
-            Admin login is governed by the <span className="font-numeric text-cyan-300">ADMIN_SECRET</span> environment variable.
-          </p>
-        ) : (
-          <form onSubmit={handleAdminPasswordUpdate} className="mt-4 flex flex-col sm:flex-row gap-3 max-w-lg">
-            <input
-              type="password"
-              value={newAdminPass}
-              onChange={(e) => setNewAdminPass(e.target.value)}
-              placeholder="New admin password (min 8 chars)"
-              aria-label="New admin password"
-              className="flex-1 rounded-md border border-slate-700 bg-[#080E1A] px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
-            />
-            <button
-              type="submit"
-              className="rounded-md border border-slate-700 bg-[#080E1A] px-4 py-2 text-xs font-medium text-slate-200 hover:border-cyan-500/40 whitespace-nowrap"
-            >
-              Update Password
-            </button>
-          </form>
-        )}
+        <p className="mt-2 text-xs text-slate-400 leading-relaxed">
+          Admin authentication is managed exclusively by the{' '}
+          <span className="font-numeric text-cyan-300">ADMIN_SECRET</span> environment variable on
+          the server (status: {envOverrides?.adminSecret ? 'configured' : 'missing'}). To rotate
+          credentials, update <span className="font-numeric text-slate-200">ADMIN_SECRET</span> in
+          Railway Variables and redeploy.
+        </p>
       </section>
 
       {/* Railway / Netlify Deployment Reference */}
       <section className="rounded-lg border border-slate-800/80 bg-[#0D1526] p-6">
         <h3 className="text-sm font-semibold text-white">Deployment Environment Variables</h3>
         <p className="mt-1 text-xs text-slate-400">
-          Required variables for Railway backend hosting and Netlify frontend hosting. No secrets are stored in source code.
+          Required variables for Railway single-deployment hosting (and optional Netlify frontend). No secrets are stored in source code.
         </p>
-        <pre className="mt-4 rounded-md border border-slate-800 bg-[#080E1A] p-4 font-numeric text-[11px] text-slate-300 overflow-x-auto">{`# Railway (Backend + TCP Proxy)
-PORT=3000
+        <pre className="mt-4 rounded-md border border-slate-800 bg-[#080E1A] p-4 font-numeric text-[11px] text-slate-300 overflow-x-auto">{`# Railway (Single Deployment: Dashboard + API + TCP Proxy)
+PORT=3000 # Auto-injected by Railway
+HTTP_PROXY_PORT=10808
+SOCKS4_PROXY_PORT=10804
+SOCKS5_PROXY_PORT=10805
 PUBLIC_PROXY_HOST=your-tcp-proxy.proxy.rlwy.net
 PROXY_USERNAME=axuser
 PROXY_PASSWORD_HASH=scrypt:<salt>:<derived>
-ADMIN_SECRET=<strong-random-secret>
+ADMIN_SECRET=<strong-random-secret-min-16-chars>
 MAX_CONNECTIONS=200
 CONNECTION_TIMEOUT=15000
 ALLOWED_DESTINATION_PORTS=80,443,8080,8443
-FRONTEND_ORIGIN=https://your-site.netlify.app
 ADBLOCK_ENABLED=false
 
-# Netlify (Frontend)
+# Optional separate Netlify frontend
+FRONTEND_ORIGIN=https://your-site.netlify.app
 VITE_API_BASE_URL=https://your-backend.up.railway.app`}</pre>
       </section>
     </div>

@@ -13,7 +13,6 @@ import {
   redactSecret,
   safeCompareStrings,
   SessionStore,
-  verifyPasswordHash,
 } from '../security/auth.ts';
 import { evaluateRedirectRisk } from '../adblock/redirectGuard.ts';
 import {
@@ -36,10 +35,6 @@ interface ApiContext {
 
 const LoginSchema = z.object({
   password: z.string().min(1).max(200),
-});
-
-const SetupSchema = z.object({
-  password: z.string().min(8, 'Admin password must be at least 8 characters').max(200),
 });
 
 const ProxyCredsSchema = z.object({
@@ -137,12 +132,8 @@ export function createApiRouter(ctx: ApiContext): express.Router {
   }
 
   function isAdminPasswordValid(password: string): boolean {
-    if (ctx.env.adminSecret) {
-      return safeCompareStrings(password, ctx.env.adminSecret);
-    }
-    const storedHash = ctx.store.getState().adminPasswordHash;
-    if (!storedHash) return false;
-    return verifyPasswordHash(password, storedHash);
+    if (!ctx.env.adminSecret) return false;
+    return safeCompareStrings(password, ctx.env.adminSecret);
   }
 
   function requireAuth(req: Request, res: Response, next: NextFunction): void {
@@ -172,11 +163,14 @@ export function createApiRouter(ctx: ApiContext): express.Router {
 
   // Public health check (required by Railway / load balancers)
   router.get('/health', (_req, res) => {
+    const proxyAuth = ctx.store.getProxyAuthStatus();
     res.json({
       status: 'ok',
       service: 'AX Proxy Gateway Ultimate',
       uptimeSeconds: Math.floor(process.uptime()),
       proxyRunning: ctx.proxyManager.isAnyRunning(),
+      adminAuthConfigured: Boolean(ctx.env.adminSecret),
+      proxyAuthState: proxyAuth.state,
       timestamp: Date.now(),
     });
   });
@@ -185,35 +179,31 @@ export function createApiRouter(ctx: ApiContext): express.Router {
   router.get('/auth/status', (req, res) => {
     const token = extractBearerToken(req.headers.authorization);
     const authenticated = ctx.sessions.validateToken(token);
+    const proxyAuth = ctx.store.getProxyAuthStatus();
     res.json({
-      setupRequired: ctx.store.isAdminSetupRequired(),
+      setupRequired: false,
+      adminSecretMissing: !ctx.env.adminSecret,
       authenticated,
       envSecretActive: Boolean(ctx.env.adminSecret),
-      proxyCredentialsConfigured: Boolean(ctx.store.getState().proxyPasswordHash),
+      proxyCredentialsConfigured: proxyAuth.state === 'configured',
+      proxyAuthState: proxyAuth.state,
     });
   });
 
-  // One-time first-run admin claim (only available when ADMIN_SECRET is unset & no hash saved)
-  router.post('/auth/setup', (req, res) => {
-    if (!ctx.store.isAdminSetupRequired()) {
-      res.status(403).json({ error: 'Admin access is already configured.' });
-      return;
-    }
-    const parsed = SetupSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid password' });
-      return;
-    }
-    ctx.store.setAdminPasswordHash(hashPassword(parsed.data.password));
-    const session = ctx.sessions.createSession();
-    res.status(201).json({
-      token: session.token,
-      expiresAt: session.expiresAt,
-      message: 'Admin password claimed successfully.',
+  // First-run public admin claim is permanently disabled to prevent takeover
+  router.post('/auth/setup', (_req, res) => {
+    res.status(403).json({
+      error: 'First-run admin claim is disabled. Configure ADMIN_SECRET via environment variables.',
     });
   });
 
   router.post('/auth/login', (req, res) => {
+    if (!ctx.env.adminSecret) {
+      res.status(503).json({
+        error: 'ADMIN_SECRET is not configured on this server. Set ADMIN_SECRET in your environment variables and restart.',
+      });
+      return;
+    }
     const ip = getClientIp(req);
     const lock = ctx.rateLimiter.isLockedOut(`admin:${ip}`);
     if (lock.locked) {
@@ -292,13 +282,16 @@ export function createApiRouter(ctx: ApiContext): express.Router {
     const displayHost = resolveDisplayHost(req);
     const protocols = ctx.proxyManager.getProtocolStatuses(displayHost);
 
+    const proxyAuth = ctx.store.getProxyAuthStatus();
     res.json({
       proxyRunning: ctx.proxyManager.isAnyRunning(),
       publicHost: displayHost,
       usingPublicEnvHost: Boolean(ctx.env.publicHost),
-      proxyUsername: state.proxyUsername,
-      proxyCredentialsConfigured: Boolean(state.proxyPasswordHash),
-      proxyPasswordRedacted: state.proxyPasswordHash ? redactSecret(state.proxyPasswordHash) : 'Not configured',
+      proxyUsername: proxyAuth.username,
+      proxyCredentialsConfigured: proxyAuth.state === 'configured',
+      proxyAuthState: proxyAuth.state,
+      proxyAuthSource: proxyAuth.source,
+      proxyPasswordRedacted: proxyAuth.passwordHash ? redactSecret(proxyAuth.passwordHash) : 'Not configured',
       protocols,
       telemetry: snapshot,
       traffic: agg,
@@ -469,6 +462,13 @@ export function createApiRouter(ctx: ApiContext): express.Router {
   });
 
   router.put('/proxy/credentials', requireAuth, (req, res) => {
+    if (ctx.store.isProxyAuthEnvManaged()) {
+      res.status(409).json({
+        error:
+          'Proxy credentials are managed via PROXY_USERNAME and PROXY_PASSWORD_HASH environment variables. Update them in Railway Variables and redeploy.',
+      });
+      return;
+    }
     const parsed = ProxyCredsSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid credentials' });
@@ -620,6 +620,7 @@ export function createApiRouter(ctx: ApiContext): express.Router {
   // Settings
   router.get('/settings', requireAuth, (req, res) => {
     const state = ctx.store.getState();
+    const proxyAuth = ctx.store.getProxyAuthStatus();
     res.json({
       settings: {
         ...state.settings,
@@ -628,11 +629,12 @@ export function createApiRouter(ctx: ApiContext): express.Router {
       envOverrides: {
         publicHost: Boolean(ctx.env.publicHost),
         adminSecret: Boolean(ctx.env.adminSecret),
-        proxyCredentials: Boolean(ctx.env.proxyPasswordHashEnv),
+        proxyCredentials: ctx.store.isProxyAuthEnvManaged(),
         adblockEnabled: ctx.env.adblockEnabledEnv !== null,
       },
-      proxyUsername: state.proxyUsername,
-      proxyCredentialsConfigured: Boolean(state.proxyPasswordHash),
+      proxyUsername: proxyAuth.username,
+      proxyCredentialsConfigured: proxyAuth.state === 'configured',
+      proxyAuthState: proxyAuth.state,
     });
   });
 
@@ -647,18 +649,10 @@ export function createApiRouter(ctx: ApiContext): express.Router {
     res.json({ settings: updated });
   });
 
-  router.put('/settings/admin-password', requireAuth, (req, res) => {
-    if (ctx.env.adminSecret) {
-      res.status(400).json({ error: 'Admin password is controlled by ADMIN_SECRET environment variable.' });
-      return;
-    }
-    const parsed = SetupSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid password' });
-      return;
-    }
-    ctx.store.setAdminPasswordHash(hashPassword(parsed.data.password));
-    res.json({ ok: true });
+  router.put('/settings/admin-password', requireAuth, (_req, res) => {
+    res.status(400).json({
+      error: 'Admin authentication is managed exclusively via the ADMIN_SECRET environment variable.',
+    });
   });
 
   return router;

@@ -16,15 +16,23 @@ export interface ProxySharedDeps {
   verifyProxyCredentials: (username: string, password: string) => boolean;
   verifySocks4UserId: (userId: string) => boolean;
   hasProxyCredentials: () => boolean;
+  getProxyAuthState?: () => {
+    state: 'configured' | 'missing' | 'partial' | 'invalid_hash';
+    source: 'env' | 'dashboard' | 'none';
+  };
   getAllowedPorts: () => number[];
   getTimeouts: () => { connectionTimeoutMs: number; idleTimeoutMs: number };
 }
 
 function parseBasicProxyAuth(headerValue: string | string[] | undefined): { username: string; password: string } | null {
   const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
-  if (!raw || !raw.startsWith('Basic ')) return null;
+  if (!raw) return null;
+  const match = /^basic\s+(.+)$/i.exec(raw.trim());
+  if (!match) return null;
+  const encoded = match[1].trim();
+  if (!encoded) return null;
   try {
-    const decoded = Buffer.from(raw.slice(6).trim(), 'base64').toString('utf8');
+    const decoded = Buffer.from(encoded, 'base64').toString('utf8');
     const sep = decoded.indexOf(':');
     if (sep === -1) return null;
     return { username: decoded.slice(0, sep), password: decoded.slice(sep + 1) };
@@ -64,10 +72,17 @@ export class HttpProxyServer {
       return { ok: false, statusCode: 429, message: 'Proxy rate limit exceeded.' };
     }
     if (!this.deps.hasProxyCredentials()) {
+      const authState = this.deps.getProxyAuthState?.().state ?? 'missing';
+      const message =
+        authState === 'invalid_hash'
+          ? 'Proxy credentials invalid: PROXY_PASSWORD_HASH must be in scrypt:<salt>:<128-hex> format.'
+          : authState === 'partial'
+            ? 'Proxy credentials incomplete. Set both PROXY_USERNAME and PROXY_PASSWORD_HASH.'
+            : 'Proxy credentials not configured. Set PROXY_USERNAME and PROXY_PASSWORD_HASH or configure in dashboard.';
       return {
         ok: false,
         statusCode: 503,
-        message: 'Proxy credentials not configured. Set PROXY_USERNAME/PROXY_PASSWORD_HASH or configure in dashboard.',
+        message,
       };
     }
     const creds = parseBasicProxyAuth(headerValue);
@@ -146,7 +161,10 @@ export class HttpProxyServer {
     const auth = this.authenticate(clientIp, req.headers['proxy-authorization']);
     if (!auth.ok) {
       this.deps.connectionManager.recordBlocked('http');
-      const headers: Record<string, string> = { 'Content-Type': 'text/plain; charset=utf-8' };
+      const headers: Record<string, string> = {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Connection': 'close',
+      };
       if (auth.statusCode === 407) {
         headers['Proxy-Authenticate'] = 'Basic realm="AX Proxy Gateway"';
       }
@@ -296,8 +314,17 @@ export class HttpProxyServer {
     const auth = this.authenticate(clientIp, req.headers['proxy-authorization']);
     if (!auth.ok) {
       this.deps.connectionManager.recordBlocked('https-connect');
+      const reason =
+        auth.statusCode === 407
+          ? 'Proxy Authentication Required'
+          : auth.statusCode === 429
+            ? 'Too Many Requests'
+            : 'Service Unavailable';
+      const body = `${auth.message}\n`;
       const challenge = auth.statusCode === 407 ? 'Proxy-Authenticate: Basic realm="AX Proxy Gateway"\r\n' : '';
-      clientSocket.end(`HTTP/1.1 ${auth.statusCode} ${auth.message}\r\n${challenge}Connection: close\r\n\r\n`);
+      clientSocket.end(
+        `HTTP/1.1 ${auth.statusCode} ${reason}\r\n${challenge}Content-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+      );
       return;
     }
 

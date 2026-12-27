@@ -55,16 +55,11 @@ export const api = {
   getAuthStatus: () =>
     apiFetch<{
       setupRequired: boolean;
+      adminSecretMissing: boolean;
       authenticated: boolean;
       envSecretActive: boolean;
       proxyCredentialsConfigured: boolean;
     }>('/api/auth/status'),
-
-  setupAdmin: (password: string) =>
-    apiFetch<{ token: string; expiresAt: number }>('/api/auth/setup', {
-      method: 'POST',
-      body: JSON.stringify({ password }),
-    }),
 
   login: (password: string) =>
     apiFetch<{ token: string; expiresAt: number }>('/api/auth/login', {
@@ -269,11 +264,5 @@ export const api = {
     apiFetch<{ settings: GatewaySettings }>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(settings),
-    }),
-
-  updateAdminPassword: (password: string) =>
-    apiFetch<{ ok: boolean }>('/api/settings/admin-password', {
-      method: 'PUT',
-      body: JSON.stringify({ password }),
     }),
 };

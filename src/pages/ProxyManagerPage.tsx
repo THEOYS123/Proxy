@@ -22,7 +22,7 @@ export function ProxyManagerPage({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [guideOs, setGuideOs] = useState<GuideOs>('android');
 
-  const [username, setUsername] = useState(status.proxyUsername || 'axuser');
+  const [username, setUsername] = useState(status.proxyUsername || '');
   const [password, setPassword] = useState('');
   const [credStatus, setCredStatus] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [savingCreds, setSavingCreds] = useState(false);

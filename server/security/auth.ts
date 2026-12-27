@@ -10,12 +10,19 @@ export function hashPassword(plain: string): string {
   return `scrypt:${salt}:${derived}`;
 }
 
-export function verifyPasswordHash(plain: string, storedHash: string): boolean {
-  if (!plain || !storedHash) return false;
+export function isValidScryptHash(storedHash: string | null | undefined): boolean {
+  if (!storedHash || typeof storedHash !== 'string') return false;
   const parts = storedHash.split(':');
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, hexKey] = parts;
-  if (!salt || !hexKey) return false;
+  if (!salt || salt.length < 8 || /\s/.test(salt)) return false;
+  if (!hexKey || hexKey.length !== SCRYPT_KEYLEN * 2 || !/^[0-9a-f]+$/i.test(hexKey)) return false;
+  return true;
+}
+
+export function verifyPasswordHash(plain: string, storedHash: string): boolean {
+  if (!plain || !isValidScryptHash(storedHash)) return false;
+  const [, salt, hexKey] = storedHash.split(':');
   try {
     const derived = crypto.scryptSync(plain, salt, SCRYPT_KEYLEN);
     const expected = Buffer.from(hexKey, 'hex');

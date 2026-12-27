@@ -22,6 +22,8 @@ export const DEFAULT_ALLOWED_PORTS = [
 
 export interface EnvConfig {
   apiPort: number;
+  isProduction: boolean;
+  isRailway: boolean;
   publicHost: string;
   proxyBindHost: string;
   frontendOrigin: string;
@@ -29,11 +31,22 @@ export interface EnvConfig {
   proxyUsernameEnv: string;
   proxyPasswordHashEnv: string;
   adblockEnabledEnv: boolean | null;
+  explicitHttpProxyPort: boolean;
+  explicitSocks4ProxyPort: boolean;
+  explicitSocks5ProxyPort: boolean;
+  dataDir: string;
   defaultSettings: GatewaySettings;
 }
 
 export function loadEnvConfig(): EnvConfig {
   const apiPort = parseIntEnv(process.env.PORT, 3000, 1, 65535);
+  const isProduction = process.env.NODE_ENV?.trim().toLowerCase() === 'production';
+  const isRailway = Boolean(
+    process.env.RAILWAY_ENVIRONMENT ||
+      process.env.RAILWAY_PROJECT_ID ||
+      process.env.RAILWAY_SERVICE_ID ||
+      process.env.RAILWAY_PUBLIC_DOMAIN,
+  );
   const publicHost =
     process.env.PUBLIC_PROXY_HOST?.trim() ||
     process.env.RAILWAY_TCP_PROXY_DOMAIN?.trim() ||
@@ -46,6 +59,8 @@ export function loadEnvConfig(): EnvConfig {
 
   return {
     apiPort,
+    isProduction,
+    isRailway,
     publicHost,
     proxyBindHost: process.env.PROXY_BIND_HOST?.trim() || '0.0.0.0',
     frontendOrigin: process.env.FRONTEND_ORIGIN?.trim() || '',
@@ -53,6 +68,10 @@ export function loadEnvConfig(): EnvConfig {
     proxyUsernameEnv: process.env.PROXY_USERNAME?.trim() || '',
     proxyPasswordHashEnv: process.env.PROXY_PASSWORD_HASH?.trim() || '',
     adblockEnabledEnv,
+    explicitHttpProxyPort: Boolean(process.env.HTTP_PROXY_PORT?.trim()),
+    explicitSocks4ProxyPort: Boolean(process.env.SOCKS4_PROXY_PORT?.trim()),
+    explicitSocks5ProxyPort: Boolean(process.env.SOCKS5_PROXY_PORT?.trim()),
+    dataDir: process.env.DATA_DIR?.trim() || '',
     defaultSettings: {
       publicHost,
       httpProxyPort: parseIntEnv(process.env.HTTP_PROXY_PORT, 10808, 1024, 65535),

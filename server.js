@@ -2,6 +2,7 @@
 import "dotenv/config";
 import express2 from "express";
 import http3 from "node:http";
+import { fileURLToPath } from "node:url";
 import path2 from "node:path";
 import fs2 from "node:fs";
 
@@ -35,11 +36,17 @@ var DEFAULT_ALLOWED_PORTS = [
 ];
 function loadEnvConfig() {
   const apiPort = parseIntEnv(process.env.PORT, 3e3, 1, 65535);
+  const isProduction = process.env.NODE_ENV?.trim().toLowerCase() === "production";
+  const isRailway = Boolean(
+    process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID || process.env.RAILWAY_SERVICE_ID || process.env.RAILWAY_PUBLIC_DOMAIN
+  );
   const publicHost = process.env.PUBLIC_PROXY_HOST?.trim() || process.env.RAILWAY_TCP_PROXY_DOMAIN?.trim() || process.env.RAILWAY_PUBLIC_DOMAIN?.trim() || "";
   const adblockEnvRaw = process.env.ADBLOCK_ENABLED?.trim().toLowerCase();
   const adblockEnabledEnv = adblockEnvRaw === "true" ? true : adblockEnvRaw === "false" ? false : null;
   return {
     apiPort,
+    isProduction,
+    isRailway,
     publicHost,
     proxyBindHost: process.env.PROXY_BIND_HOST?.trim() || "0.0.0.0",
     frontendOrigin: process.env.FRONTEND_ORIGIN?.trim() || "",
@@ -47,6 +54,10 @@ function loadEnvConfig() {
     proxyUsernameEnv: process.env.PROXY_USERNAME?.trim() || "",
     proxyPasswordHashEnv: process.env.PROXY_PASSWORD_HASH?.trim() || "",
     adblockEnabledEnv,
+    explicitHttpProxyPort: Boolean(process.env.HTTP_PROXY_PORT?.trim()),
+    explicitSocks4ProxyPort: Boolean(process.env.SOCKS4_PROXY_PORT?.trim()),
+    explicitSocks5ProxyPort: Boolean(process.env.SOCKS5_PROXY_PORT?.trim()),
+    dataDir: process.env.DATA_DIR?.trim() || "",
     defaultSettings: {
       publicHost,
       httpProxyPort: parseIntEnv(process.env.HTTP_PROXY_PORT, 10808, 1024, 65535),
@@ -73,8 +84,104 @@ function loadEnvConfig() {
 // server/store.ts
 import fs from "node:fs";
 import path from "node:path";
-var DATA_DIR = path.resolve(process.cwd(), "data");
-var STATE_FILE = path.resolve(DATA_DIR, "ax-state.json");
+
+// server/security/auth.ts
+import crypto from "node:crypto";
+var SCRYPT_KEYLEN = 64;
+var SESSION_TTL_MS = 12 * 60 * 60 * 1e3;
+var MAX_SESSIONS = 100;
+function hashPassword(plain) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(plain, salt, SCRYPT_KEYLEN).toString("hex");
+  return `scrypt:${salt}:${derived}`;
+}
+function isValidScryptHash(storedHash) {
+  if (!storedHash || typeof storedHash !== "string") return false;
+  const parts = storedHash.split(":");
+  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
+  const [, salt, hexKey] = parts;
+  if (!salt || salt.length < 8 || /\s/.test(salt)) return false;
+  if (!hexKey || hexKey.length !== SCRYPT_KEYLEN * 2 || !/^[0-9a-f]+$/i.test(hexKey)) return false;
+  return true;
+}
+function verifyPasswordHash(plain, storedHash) {
+  if (!plain || !isValidScryptHash(storedHash)) return false;
+  const [, salt, hexKey] = storedHash.split(":");
+  try {
+    const derived = crypto.scryptSync(plain, salt, SCRYPT_KEYLEN);
+    const expected = Buffer.from(hexKey, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+function safeCompareStrings(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const digestA = crypto.createHash("sha256").update(a).digest();
+  const digestB = crypto.createHash("sha256").update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+var SessionStore = class {
+  constructor() {
+    this.sessions = /* @__PURE__ */ new Map();
+  }
+  createSession() {
+    this.pruneExpired();
+    if (this.sessions.size >= MAX_SESSIONS) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (oldestKey) this.sessions.delete(oldestKey);
+    }
+    const token = crypto.randomBytes(32).toString("hex");
+    const now = Date.now();
+    const expiresAt = now + SESSION_TTL_MS;
+    this.sessions.set(token, {
+      token,
+      role: "admin",
+      createdAt: now,
+      expiresAt,
+      lastSeenAt: now
+    });
+    return { token, expiresAt };
+  }
+  validateToken(token) {
+    if (!token) return false;
+    const record = this.sessions.get(token);
+    if (!record) return false;
+    const now = Date.now();
+    if (now > record.expiresAt) {
+      this.sessions.delete(token);
+      return false;
+    }
+    record.lastSeenAt = now;
+    return true;
+  }
+  revokeToken(token) {
+    if (token) this.sessions.delete(token);
+  }
+  revokeAll() {
+    this.sessions.clear();
+  }
+  pruneExpired() {
+    const now = Date.now();
+    for (const [key, rec] of this.sessions.entries()) {
+      if (now > rec.expiresAt) this.sessions.delete(key);
+    }
+  }
+};
+function extractBearerToken(authHeader) {
+  if (!authHeader) return void 0;
+  const match = /^Bearer\s+([a-f0-9]{32,128})$/i.exec(authHeader.trim());
+  return match?.[1];
+}
+function redactSecret(value) {
+  if (!value) return "Not configured";
+  if (value.length <= 4) return "\u2022\u2022\u2022\u2022";
+  return `${value.slice(0, 2)}${"\u2022".repeat(Math.min(8, value.length - 4))}${value.slice(-2)}`;
+}
+
+// server/store.ts
+var DEFAULT_DATA_DIR = path.resolve(process.cwd(), "data");
 function createDefaultAdBlockConfig(enabledOverride) {
   return {
     enabled: enabledOverride ?? false,
@@ -94,9 +201,11 @@ function createDefaultAdBlockConfig(enabledOverride) {
 var StateStore = class {
   constructor(env) {
     this.env = env;
+    this.dataDir = env.dataDir ? path.resolve(env.dataDir) : DEFAULT_DATA_DIR;
+    this.stateFile = path.resolve(this.dataDir, "ax-state.json");
     this.state = {
       adminPasswordHash: null,
-      proxyUsername: env.proxyUsernameEnv || "axuser",
+      proxyUsername: env.proxyUsernameEnv || "",
       proxyPasswordHash: env.proxyPasswordHashEnv || null,
       settings: { ...env.defaultSettings },
       adblock: createDefaultAdBlockConfig(env.adblockEnabledEnv),
@@ -106,29 +215,33 @@ var StateStore = class {
     this.load();
   }
   ensureSafeDataDir() {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 448 });
+    if (!fs.existsSync(this.dataDir)) {
+      fs.mkdirSync(this.dataDir, { recursive: true, mode: 448 });
     }
   }
   load() {
     try {
-      if (!fs.existsSync(STATE_FILE)) return;
-      const raw = fs.readFileSync(STATE_FILE, "utf8");
+      if (!fs.existsSync(this.stateFile)) return;
+      const raw = fs.readFileSync(this.stateFile, "utf8");
       const parsed = JSON.parse(raw);
       if (typeof parsed.adminPasswordHash === "string" && parsed.adminPasswordHash.startsWith("scrypt:")) {
         this.state.adminPasswordHash = parsed.adminPasswordHash;
       }
-      if (!this.env.proxyUsernameEnv && typeof parsed.proxyUsername === "string" && parsed.proxyUsername.trim()) {
+      const envManagesProxyAuth = this.isProxyAuthEnvManaged();
+      if (!envManagesProxyAuth && typeof parsed.proxyUsername === "string" && parsed.proxyUsername.trim()) {
         this.state.proxyUsername = parsed.proxyUsername.trim();
       }
-      if (!this.env.proxyPasswordHashEnv && typeof parsed.proxyPasswordHash === "string" && parsed.proxyPasswordHash.startsWith("scrypt:")) {
+      if (!envManagesProxyAuth && typeof parsed.proxyPasswordHash === "string" && isValidScryptHash(parsed.proxyPasswordHash)) {
         this.state.proxyPasswordHash = parsed.proxyPasswordHash;
       }
       if (parsed.settings && typeof parsed.settings === "object") {
         this.state.settings = {
           ...this.state.settings,
           ...parsed.settings,
-          publicHost: this.env.publicHost || parsed.settings.publicHost || ""
+          publicHost: this.env.publicHost || parsed.settings.publicHost || "",
+          httpProxyPort: this.env.explicitHttpProxyPort ? this.env.defaultSettings.httpProxyPort : parsed.settings.httpProxyPort ?? this.env.defaultSettings.httpProxyPort,
+          socks4ProxyPort: this.env.explicitSocks4ProxyPort ? this.env.defaultSettings.socks4ProxyPort : parsed.settings.socks4ProxyPort ?? this.env.defaultSettings.socks4ProxyPort,
+          socks5ProxyPort: this.env.explicitSocks5ProxyPort ? this.env.defaultSettings.socks5ProxyPort : parsed.settings.socks5ProxyPort ?? this.env.defaultSettings.socks5ProxyPort
         };
       }
       if (parsed.adblock && typeof parsed.adblock === "object") {
@@ -154,8 +267,8 @@ var StateStore = class {
   save() {
     try {
       this.ensureSafeDataDir();
-      const targetPath = path.resolve(STATE_FILE);
-      if (!targetPath.startsWith(DATA_DIR + path.sep)) {
+      const targetPath = path.resolve(this.stateFile);
+      if (!targetPath.startsWith(this.dataDir + path.sep)) {
         throw new Error("Unsafe state file path");
       }
       const tmpPath = `${targetPath}.tmp`;
@@ -168,15 +281,50 @@ var StateStore = class {
     return this.state;
   }
   isAdminSetupRequired() {
-    if (this.env.adminSecret) return false;
-    return !this.state.adminPasswordHash;
+    return false;
   }
   setAdminPasswordHash(hash) {
     this.state.adminPasswordHash = hash;
     this.save();
   }
+  isProxyAuthEnvManaged() {
+    return Boolean(this.env.proxyUsernameEnv || this.env.proxyPasswordHashEnv);
+  }
+  getProxyAuthStatus() {
+    if (this.isProxyAuthEnvManaged()) {
+      const username2 = this.env.proxyUsernameEnv;
+      const passwordHash2 = this.env.proxyPasswordHashEnv || null;
+      if (!username2 || !passwordHash2) {
+        return { state: "partial", source: "env", username: "", passwordHash: null };
+      }
+      if (!isValidScryptHash(passwordHash2)) {
+        return { state: "invalid_hash", source: "env", username: "", passwordHash: null };
+      }
+      return { state: "configured", source: "env", username: username2, passwordHash: passwordHash2 };
+    }
+    const username = this.state.proxyUsername.trim();
+    const passwordHash = this.state.proxyPasswordHash;
+    if (!username && !passwordHash) {
+      return { state: "missing", source: "none", username: "", passwordHash: null };
+    }
+    if (!username || !passwordHash) {
+      return { state: "partial", source: "dashboard", username: "", passwordHash: null };
+    }
+    if (!isValidScryptHash(passwordHash)) {
+      return { state: "invalid_hash", source: "dashboard", username: "", passwordHash: null };
+    }
+    return { state: "configured", source: "dashboard", username, passwordHash };
+  }
   setProxyCredentials(username, passwordHash) {
-    this.state.proxyUsername = username;
+    if (this.isProxyAuthEnvManaged()) {
+      throw new Error(
+        "Proxy credentials are managed by PROXY_USERNAME/PROXY_PASSWORD_HASH environment variables."
+      );
+    }
+    if (!isValidScryptHash(passwordHash)) {
+      throw new Error("Invalid proxy password hash format.");
+    }
+    this.state.proxyUsername = username.trim();
     this.state.proxyPasswordHash = passwordHash;
     this.save();
   }
@@ -325,95 +473,6 @@ var SecurityRateLimiter = class {
     }
   }
 };
-
-// server/security/auth.ts
-import crypto from "node:crypto";
-var SCRYPT_KEYLEN = 64;
-var SESSION_TTL_MS = 12 * 60 * 60 * 1e3;
-var MAX_SESSIONS = 100;
-function hashPassword(plain) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(plain, salt, SCRYPT_KEYLEN).toString("hex");
-  return `scrypt:${salt}:${derived}`;
-}
-function verifyPasswordHash(plain, storedHash) {
-  if (!plain || !storedHash) return false;
-  const parts = storedHash.split(":");
-  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
-  const [, salt, hexKey] = parts;
-  if (!salt || !hexKey) return false;
-  try {
-    const derived = crypto.scryptSync(plain, salt, SCRYPT_KEYLEN);
-    const expected = Buffer.from(hexKey, "hex");
-    if (derived.length !== expected.length) return false;
-    return crypto.timingSafeEqual(derived, expected);
-  } catch {
-    return false;
-  }
-}
-function safeCompareStrings(a, b) {
-  if (typeof a !== "string" || typeof b !== "string") return false;
-  const digestA = crypto.createHash("sha256").update(a).digest();
-  const digestB = crypto.createHash("sha256").update(b).digest();
-  return crypto.timingSafeEqual(digestA, digestB);
-}
-var SessionStore = class {
-  constructor() {
-    this.sessions = /* @__PURE__ */ new Map();
-  }
-  createSession() {
-    this.pruneExpired();
-    if (this.sessions.size >= MAX_SESSIONS) {
-      const oldestKey = this.sessions.keys().next().value;
-      if (oldestKey) this.sessions.delete(oldestKey);
-    }
-    const token = crypto.randomBytes(32).toString("hex");
-    const now = Date.now();
-    const expiresAt = now + SESSION_TTL_MS;
-    this.sessions.set(token, {
-      token,
-      role: "admin",
-      createdAt: now,
-      expiresAt,
-      lastSeenAt: now
-    });
-    return { token, expiresAt };
-  }
-  validateToken(token) {
-    if (!token) return false;
-    const record = this.sessions.get(token);
-    if (!record) return false;
-    const now = Date.now();
-    if (now > record.expiresAt) {
-      this.sessions.delete(token);
-      return false;
-    }
-    record.lastSeenAt = now;
-    return true;
-  }
-  revokeToken(token) {
-    if (token) this.sessions.delete(token);
-  }
-  revokeAll() {
-    this.sessions.clear();
-  }
-  pruneExpired() {
-    const now = Date.now();
-    for (const [key, rec] of this.sessions.entries()) {
-      if (now > rec.expiresAt) this.sessions.delete(key);
-    }
-  }
-};
-function extractBearerToken(authHeader) {
-  if (!authHeader) return void 0;
-  const match = /^Bearer\s+([a-f0-9]{32,128})$/i.exec(authHeader.trim());
-  return match?.[1];
-}
-function redactSecret(value) {
-  if (!value) return "Not configured";
-  if (value.length <= 4) return "\u2022\u2022\u2022\u2022";
-  return `${value.slice(0, 2)}${"\u2022".repeat(Math.min(8, value.length - 4))}${value.slice(-2)}`;
-}
 
 // server/adblock/defaultLists.ts
 var CURATED_FILTER_LISTS = [
@@ -1195,9 +1254,13 @@ import net3 from "node:net";
 import { URL as URL2 } from "node:url";
 function parseBasicProxyAuth(headerValue) {
   const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
-  if (!raw || !raw.startsWith("Basic ")) return null;
+  if (!raw) return null;
+  const match = /^basic\s+(.+)$/i.exec(raw.trim());
+  if (!match) return null;
+  const encoded = match[1].trim();
+  if (!encoded) return null;
   try {
-    const decoded = Buffer.from(raw.slice(6).trim(), "base64").toString("utf8");
+    const decoded = Buffer.from(encoded, "base64").toString("utf8");
     const sep = decoded.indexOf(":");
     if (sep === -1) return null;
     return { username: decoded.slice(0, sep), password: decoded.slice(sep + 1) };
@@ -1232,10 +1295,12 @@ var HttpProxyServer = class {
       return { ok: false, statusCode: 429, message: "Proxy rate limit exceeded." };
     }
     if (!this.deps.hasProxyCredentials()) {
+      const authState = this.deps.getProxyAuthState?.().state ?? "missing";
+      const message = authState === "invalid_hash" ? "Proxy credentials invalid: PROXY_PASSWORD_HASH must be in scrypt:<salt>:<128-hex> format." : authState === "partial" ? "Proxy credentials incomplete. Set both PROXY_USERNAME and PROXY_PASSWORD_HASH." : "Proxy credentials not configured. Set PROXY_USERNAME and PROXY_PASSWORD_HASH or configure in dashboard.";
       return {
         ok: false,
         statusCode: 503,
-        message: "Proxy credentials not configured. Set PROXY_USERNAME/PROXY_PASSWORD_HASH or configure in dashboard."
+        message
       };
     }
     const creds = parseBasicProxyAuth(headerValue);
@@ -1306,7 +1371,10 @@ var HttpProxyServer = class {
     const auth = this.authenticate(clientIp, req.headers["proxy-authorization"]);
     if (!auth.ok) {
       this.deps.connectionManager.recordBlocked("http");
-      const headers = { "Content-Type": "text/plain; charset=utf-8" };
+      const headers = {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Connection": "close"
+      };
       if (auth.statusCode === 407) {
         headers["Proxy-Authenticate"] = 'Basic realm="AX Proxy Gateway"';
       }
@@ -1441,11 +1509,18 @@ var HttpProxyServer = class {
     const auth = this.authenticate(clientIp, req.headers["proxy-authorization"]);
     if (!auth.ok) {
       this.deps.connectionManager.recordBlocked("https-connect");
+      const reason = auth.statusCode === 407 ? "Proxy Authentication Required" : auth.statusCode === 429 ? "Too Many Requests" : "Service Unavailable";
+      const body = `${auth.message}
+`;
       const challenge = auth.statusCode === 407 ? 'Proxy-Authenticate: Basic realm="AX Proxy Gateway"\r\n' : "";
-      clientSocket.end(`HTTP/1.1 ${auth.statusCode} ${auth.message}\r
-${challenge}Connection: close\r
+      clientSocket.end(
+        `HTTP/1.1 ${auth.statusCode} ${reason}\r
+${challenge}Content-Type: text/plain; charset=utf-8\r
+Content-Length: ${Buffer.byteLength(body)}\r
+Connection: close\r
 \r
-`);
+${body}`
+      );
       return;
     }
     if (!this.deps.connectionManager.canAccept()) {
@@ -2134,20 +2209,21 @@ var ProxyManager = class {
       rateLimiter: this.rateLimiter,
       adblock: this.adblock,
       verifyProxyCredentials: (username, password) => {
-        const state = this.store.getState();
-        if (!state.proxyUsername || !state.proxyPasswordHash) return false;
-        const userOk = safeCompareStrings(username, state.proxyUsername);
-        const passOk = verifyPasswordHash(password, state.proxyPasswordHash);
+        const auth = this.store.getProxyAuthStatus();
+        if (auth.state !== "configured" || !auth.passwordHash) return false;
+        const userOk = safeCompareStrings(username, auth.username);
+        const passOk = verifyPasswordHash(password, auth.passwordHash);
         return userOk && passOk;
       },
       verifySocks4UserId: (userId) => {
-        const state = this.store.getState();
-        if (!state.proxyUsername || !state.proxyPasswordHash) return false;
-        return Boolean(userId) && safeCompareStrings(userId, state.proxyUsername);
+        const auth = this.store.getProxyAuthStatus();
+        if (auth.state !== "configured") return false;
+        return Boolean(userId) && safeCompareStrings(userId, auth.username);
       },
-      hasProxyCredentials: () => {
-        const state = this.store.getState();
-        return Boolean(state.proxyUsername && state.proxyPasswordHash);
+      hasProxyCredentials: () => this.store.getProxyAuthStatus().state === "configured",
+      getProxyAuthState: () => {
+        const auth = this.store.getProxyAuthStatus();
+        return { state: auth.state, source: auth.source };
       },
       getAllowedPorts: () => this.store.getState().settings.allowedDestinationPorts,
       getTimeouts: () => ({
@@ -2852,9 +2928,6 @@ async function runDiagnosticsSuite(params) {
 var LoginSchema = z.object({
   password: z.string().min(1).max(200)
 });
-var SetupSchema = z.object({
-  password: z.string().min(8, "Admin password must be at least 8 characters").max(200)
-});
 var ProxyCredsSchema = z.object({
   username: z.string().trim().min(3).max(64).regex(/^[a-zA-Z0-9._-]+$/, "Username may contain letters, numbers, ., _, -"),
   password: z.string().min(6).max(128)
@@ -2939,12 +3012,8 @@ data: ${payload}
     return hostHeader || "localhost";
   }
   function isAdminPasswordValid(password) {
-    if (ctx.env.adminSecret) {
-      return safeCompareStrings(password, ctx.env.adminSecret);
-    }
-    const storedHash = ctx.store.getState().adminPasswordHash;
-    if (!storedHash) return false;
-    return verifyPasswordHash(password, storedHash);
+    if (!ctx.env.adminSecret) return false;
+    return safeCompareStrings(password, ctx.env.adminSecret);
   }
   function requireAuth(req, res, next) {
     const token = extractBearerToken(req.headers.authorization);
@@ -2969,43 +3038,42 @@ data: ${payload}
     next();
   });
   router.get("/health", (_req, res) => {
+    const proxyAuth = ctx.store.getProxyAuthStatus();
     res.json({
       status: "ok",
       service: "AX Proxy Gateway Ultimate",
       uptimeSeconds: Math.floor(process.uptime()),
       proxyRunning: ctx.proxyManager.isAnyRunning(),
+      adminAuthConfigured: Boolean(ctx.env.adminSecret),
+      proxyAuthState: proxyAuth.state,
       timestamp: Date.now()
     });
   });
   router.get("/auth/status", (req, res) => {
     const token = extractBearerToken(req.headers.authorization);
     const authenticated = ctx.sessions.validateToken(token);
+    const proxyAuth = ctx.store.getProxyAuthStatus();
     res.json({
-      setupRequired: ctx.store.isAdminSetupRequired(),
+      setupRequired: false,
+      adminSecretMissing: !ctx.env.adminSecret,
       authenticated,
       envSecretActive: Boolean(ctx.env.adminSecret),
-      proxyCredentialsConfigured: Boolean(ctx.store.getState().proxyPasswordHash)
+      proxyCredentialsConfigured: proxyAuth.state === "configured",
+      proxyAuthState: proxyAuth.state
     });
   });
-  router.post("/auth/setup", (req, res) => {
-    if (!ctx.store.isAdminSetupRequired()) {
-      res.status(403).json({ error: "Admin access is already configured." });
-      return;
-    }
-    const parsed = SetupSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid password" });
-      return;
-    }
-    ctx.store.setAdminPasswordHash(hashPassword(parsed.data.password));
-    const session = ctx.sessions.createSession();
-    res.status(201).json({
-      token: session.token,
-      expiresAt: session.expiresAt,
-      message: "Admin password claimed successfully."
+  router.post("/auth/setup", (_req, res) => {
+    res.status(403).json({
+      error: "First-run admin claim is disabled. Configure ADMIN_SECRET via environment variables."
     });
   });
   router.post("/auth/login", (req, res) => {
+    if (!ctx.env.adminSecret) {
+      res.status(503).json({
+        error: "ADMIN_SECRET is not configured on this server. Set ADMIN_SECRET in your environment variables and restart."
+      });
+      return;
+    }
     const ip = getClientIp(req);
     const lock = ctx.rateLimiter.isLockedOut(`admin:${ip}`);
     if (lock.locked) {
@@ -3075,13 +3143,16 @@ data: ${JSON.stringify({ timestamp: Date.now() })}
     const agg = ctx.proxyManager.connectionManager.getAggregateCounters();
     const displayHost = resolveDisplayHost(req);
     const protocols = ctx.proxyManager.getProtocolStatuses(displayHost);
+    const proxyAuth = ctx.store.getProxyAuthStatus();
     res.json({
       proxyRunning: ctx.proxyManager.isAnyRunning(),
       publicHost: displayHost,
       usingPublicEnvHost: Boolean(ctx.env.publicHost),
-      proxyUsername: state.proxyUsername,
-      proxyCredentialsConfigured: Boolean(state.proxyPasswordHash),
-      proxyPasswordRedacted: state.proxyPasswordHash ? redactSecret(state.proxyPasswordHash) : "Not configured",
+      proxyUsername: proxyAuth.username,
+      proxyCredentialsConfigured: proxyAuth.state === "configured",
+      proxyAuthState: proxyAuth.state,
+      proxyAuthSource: proxyAuth.source,
+      proxyPasswordRedacted: proxyAuth.passwordHash ? redactSecret(proxyAuth.passwordHash) : "Not configured",
       protocols,
       telemetry: snapshot,
       traffic: agg,
@@ -3230,6 +3301,12 @@ data: ${JSON.stringify({ timestamp: Date.now() })}
     });
   });
   router.put("/proxy/credentials", requireAuth, (req, res) => {
+    if (ctx.store.isProxyAuthEnvManaged()) {
+      res.status(409).json({
+        error: "Proxy credentials are managed via PROXY_USERNAME and PROXY_PASSWORD_HASH environment variables. Update them in Railway Variables and redeploy."
+      });
+      return;
+    }
     const parsed = ProxyCredsSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid credentials" });
@@ -3364,6 +3441,7 @@ data: ${JSON.stringify({ timestamp: Date.now() })}
   });
   router.get("/settings", requireAuth, (req, res) => {
     const state = ctx.store.getState();
+    const proxyAuth = ctx.store.getProxyAuthStatus();
     res.json({
       settings: {
         ...state.settings,
@@ -3372,11 +3450,12 @@ data: ${JSON.stringify({ timestamp: Date.now() })}
       envOverrides: {
         publicHost: Boolean(ctx.env.publicHost),
         adminSecret: Boolean(ctx.env.adminSecret),
-        proxyCredentials: Boolean(ctx.env.proxyPasswordHashEnv),
+        proxyCredentials: ctx.store.isProxyAuthEnvManaged(),
         adblockEnabled: ctx.env.adblockEnabledEnv !== null
       },
-      proxyUsername: state.proxyUsername,
-      proxyCredentialsConfigured: Boolean(state.proxyPasswordHash)
+      proxyUsername: proxyAuth.username,
+      proxyCredentialsConfigured: proxyAuth.state === "configured",
+      proxyAuthState: proxyAuth.state
     });
   });
   router.put("/settings", requireAuth, (req, res) => {
@@ -3389,27 +3468,83 @@ data: ${JSON.stringify({ timestamp: Date.now() })}
     ctx.proxyManager.applySettings();
     res.json({ settings: updated });
   });
-  router.put("/settings/admin-password", requireAuth, (req, res) => {
-    if (ctx.env.adminSecret) {
-      res.status(400).json({ error: "Admin password is controlled by ADMIN_SECRET environment variable." });
-      return;
-    }
-    const parsed = SetupSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid password" });
-      return;
-    }
-    ctx.store.setAdminPasswordHash(hashPassword(parsed.data.password));
-    res.json({ ok: true });
+  router.put("/settings/admin-password", requireAuth, (_req, res) => {
+    res.status(400).json({
+      error: "Admin authentication is managed exclusively via the ADMIN_SECRET environment variable."
+    });
   });
   return router;
 }
 
 // server.ts
+var __filename = fileURLToPath(import.meta.url);
+var __dirname = path2.dirname(__filename);
+function resolveDistDir() {
+  const candidates = [
+    path2.resolve(__dirname, "dist"),
+    path2.resolve(process.cwd(), "dist")
+  ];
+  for (const dir of candidates) {
+    if (fs2.existsSync(path2.join(dir, "index.html"))) {
+      return dir;
+    }
+  }
+  return candidates[0];
+}
 async function bootstrap() {
   const env = loadEnvConfig();
+  if (env.isProduction || env.isRailway) {
+    if (!env.adminSecret) {
+      console.error(
+        "[AX Proxy Gateway] FATAL: ADMIN_SECRET environment variable is required in production/Railway deployments. Refusing to start to prevent unauthorized access."
+      );
+      process.exit(1);
+    }
+    if (env.adminSecret.length < 8) {
+      console.error(
+        "[AX Proxy Gateway] FATAL: ADMIN_SECRET must be at least 8 characters (16+ random characters recommended). Refusing to start."
+      );
+      process.exit(1);
+    }
+  } else if (!env.adminSecret) {
+    console.warn(
+      "[AX Proxy Gateway] ADMIN_SECRET is not set. Admin login and first-run setup remain locked until ADMIN_SECRET is configured."
+    );
+  }
   const store = new StateStore(env);
   const state = store.getState();
+  const proxyAuth = store.getProxyAuthStatus();
+  if (proxyAuth.state === "configured") {
+    console.log(`[AX Proxy Gateway] Proxy authentication configured (source: ${proxyAuth.source}, method: scrypt)`);
+  } else if (proxyAuth.state === "invalid_hash") {
+    console.warn(
+      "[AX Proxy Gateway] WARNING: PROXY_PASSWORD_HASH format is invalid (expected scrypt:<salt>:<128-hex>). Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF)."
+    );
+  } else if (proxyAuth.state === "partial") {
+    console.warn(
+      "[AX Proxy Gateway] WARNING: Proxy credentials are incomplete. Set both PROXY_USERNAME and PROXY_PASSWORD_HASH. Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF)."
+    );
+  } else {
+    console.warn(
+      "[AX Proxy Gateway] WARNING: Proxy credentials not configured. Set PROXY_USERNAME and PROXY_PASSWORD_HASH (or configure via dashboard). Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF)."
+    );
+  }
+  const proxyPorts = [
+    { name: "HTTP_PROXY_PORT", port: state.settings.httpProxyPort },
+    { name: "SOCKS4_PROXY_PORT", port: state.settings.socks4ProxyPort },
+    { name: "SOCKS5_PROXY_PORT", port: state.settings.socks5ProxyPort }
+  ];
+  const seenPorts = /* @__PURE__ */ new Map([[env.apiPort, "PORT"]]);
+  for (const p of proxyPorts) {
+    const existing = seenPorts.get(p.port);
+    if (existing) {
+      console.error(
+        `[AX Proxy Gateway] FATAL: ${p.name} (${p.port}) conflicts with ${existing} (${p.port}). Use distinct ports.`
+      );
+      process.exit(1);
+    }
+    seenPorts.set(p.port, p.name);
+  }
   const rateLimiter = new SecurityRateLimiter(
     6e4,
     state.settings.rateLimitMaxPerMinute,
@@ -3450,8 +3585,12 @@ async function bootstrap() {
       sessions
     })
   );
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found" });
+  });
   const isProd = process.env.NODE_ENV === "production";
-  const distDir = path2.resolve(process.cwd(), "dist");
+  const distDir = resolveDistDir();
+  const indexHtmlPath = path2.join(distDir, "index.html");
   if (!isProd && fs2.existsSync(path2.resolve(process.cwd(), "index.html"))) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
@@ -3459,15 +3598,42 @@ async function bootstrap() {
       appType: "spa"
     });
     app.use(vite.middlewares);
-  } else if (fs2.existsSync(distDir)) {
-    app.use(express2.static(distDir));
+  } else if (fs2.existsSync(indexHtmlPath)) {
+    console.log(`[AX Proxy Gateway] Serving frontend SPA from ${distDir}`);
+    app.use(
+      express2.static(distDir, {
+        index: "index.html",
+        fallthrough: true,
+        maxAge: "1h",
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith("index.html")) {
+            res.setHeader("Cache-Control", "no-cache");
+          }
+        }
+      })
+    );
+    const staticAssetExt = /\.(js|mjs|css|map|png|jpg|jpeg|gif|svg|webp|ico|woff|woff2|ttf|eot|json|txt)$/i;
     app.get("*", (req, res) => {
-      if (req.path.startsWith("/api/")) {
-        res.status(404).json({ error: "Not found" });
+      if (req.path === "/api" || req.path.startsWith("/api/")) {
+        res.status(404).json({ error: "API endpoint not found" });
         return;
       }
-      res.sendFile(path2.join(distDir, "index.html"));
+      if (req.path.startsWith("/assets/") || staticAssetExt.test(req.path)) {
+        res.status(404).type("text/plain").send("Asset not found");
+        return;
+      }
+      res.setHeader("Cache-Control", "no-cache");
+      res.sendFile(indexHtmlPath, (err) => {
+        if (err && !res.headersSent) {
+          console.error("[AX Proxy Gateway] Failed to send index.html:", err.message);
+          res.status(500).type("text/plain").send("Failed to load frontend");
+        }
+      });
     });
+  } else {
+    console.error(
+      `[AX Proxy Gateway] ERROR: Built frontend not found at ${indexHtmlPath}. Run "bun run build" and verify dist/ is copied into the Docker image.`
+    );
   }
   const httpServer = http3.createServer(app);
   httpServer.listen(env.apiPort, "0.0.0.0", () => {

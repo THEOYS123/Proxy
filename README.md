@@ -27,23 +27,24 @@ Copy `.env.example` and configure these in Railway / Netlify (never commit real 
 | `PUBLIC_PROXY_HOST` | Public hostname assigned by Railway TCP Proxy. |
 | `PROXY_USERNAME` | Username / User ID required by proxy clients. |
 | `PROXY_PASSWORD_HASH` | `scrypt:<salt>:<hex>` hash for proxy authentication. |
-| `ADMIN_SECRET` | Admin password overriding first-run dashboard claim flow. |
+| `ADMIN_SECRET` | **Required in production/Railway** (min 8 chars, 16+ random recommended). Startup fails closed if missing; first-run admin claim is disabled. |
 | `MAX_CONNECTIONS` | Max concurrent active proxy sockets (default `200`). |
 | `CONNECTION_TIMEOUT` | Upstream connect timeout in ms (default `15000`). |
 | `ALLOWED_DESTINATION_PORTS` | Comma-separated outbound destination port allowlist. |
-| `FRONTEND_ORIGIN` | Allowed Netlify origin for CORS. |
+| `FRONTEND_ORIGIN` | Allowed Netlify origin for CORS (optional if using single Railway deployment). |
 | `ADBLOCK_ENABLED` | Optional override (`true` / `false`) for AX AdBlock. |
-| `VITE_API_BASE_URL` | Railway API URL set in Netlify environment variables. |
+| `VITE_API_BASE_URL` | Railway API URL set in Netlify environment variables (optional for single Railway deployment). |
 
 To generate a `PROXY_PASSWORD_HASH`:
 ```bash
-node -e "import('crypto').then(c=>{const s=c.randomBytes(16).toString('hex');console.log('scrypt:'+s+':'+c.scryptSync(process.argv[1],s,64).toString('hex'))})" "your-password"
+bun -e "import crypto from 'node:crypto';const s=crypto.randomBytes(16).toString('hex');console.log('scrypt:'+s+':'+crypto.scryptSync(process.argv[1],s,64).toString('hex'))" "your-password"
 ```
 
 ## Platform Notes & Limitations
 
+- **Bun Docker Build (Railway Single Deployment)**: The repository uses `bun.lock` (no `package-lock.json`). `Dockerfile` uses `oven/bun:1-alpine`, runs `bun install --frozen-lockfile`, builds both `dist/` (frontend) and `server.js` (backend) via `bun run build`, and starts with `bun server.js` serving both the React dashboard and REST/SSE API on `PORT`.
 - **Railway TCP Proxy**: Railway assigns one public TCP proxy hostname/port per exposed internal TCP port. On Railway's Hobby/Pro plans, expose the internal ports you use (`10808` for HTTP/CONNECT, `10805` for SOCKS5, `10804` for SOCKS4/4a) and enter the Railway TCP Proxy host/port in `PUBLIC_PROXY_HOST` and Settings.
-- **Netlify**: Only hosts the static React dashboard. Do not attempt to run SOCKS/TCP proxies through Netlify Functions.
+- **Netlify**: Optional static host for the React dashboard. Do not attempt to run SOCKS/TCP proxies through Netlify Functions.
 - **Android**: Built-in Android Wi-Fi manual proxy settings only support HTTP proxies for apps that respect system settings; global SOCKS5 requires a compatible client app (e.g. Tun2Socks / SagerNet / NekoBox).
 - **SOCKS5 UDP ASSOCIATE**: Cleanly rejected (`0x07 Command not supported`) unless explicitly implemented.
 - **AX AdBlock & Redirect Guard**: Proxy-layer filtering operates strictly on domain names without TLS interception. Cosmetic HTTPS element hiding and browser navigation confirmation warnings require a browser extension.

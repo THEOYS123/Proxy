@@ -38,20 +38,21 @@ export class ProxyManager {
       rateLimiter: this.rateLimiter,
       adblock: this.adblock,
       verifyProxyCredentials: (username, password) => {
-        const state = this.store.getState();
-        if (!state.proxyUsername || !state.proxyPasswordHash) return false;
-        const userOk = safeCompareStrings(username, state.proxyUsername);
-        const passOk = verifyPasswordHash(password, state.proxyPasswordHash);
+        const auth = this.store.getProxyAuthStatus();
+        if (auth.state !== 'configured' || !auth.passwordHash) return false;
+        const userOk = safeCompareStrings(username, auth.username);
+        const passOk = verifyPasswordHash(password, auth.passwordHash);
         return userOk && passOk;
       },
       verifySocks4UserId: (userId) => {
-        const state = this.store.getState();
-        if (!state.proxyUsername || !state.proxyPasswordHash) return false;
-        return Boolean(userId) && safeCompareStrings(userId, state.proxyUsername);
+        const auth = this.store.getProxyAuthStatus();
+        if (auth.state !== 'configured') return false;
+        return Boolean(userId) && safeCompareStrings(userId, auth.username);
       },
-      hasProxyCredentials: () => {
-        const state = this.store.getState();
-        return Boolean(state.proxyUsername && state.proxyPasswordHash);
+      hasProxyCredentials: () => this.store.getProxyAuthStatus().state === 'configured',
+      getProxyAuthState: () => {
+        const auth = this.store.getProxyAuthStatus();
+        return { state: auth.state, source: auth.source };
       },
       getAllowedPorts: () => this.store.getState().settings.allowedDestinationPorts,
       getTimeouts: () => ({

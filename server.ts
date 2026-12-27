@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import fs from 'node:fs';
 import { loadEnvConfig } from './server/config.ts';
@@ -12,10 +13,79 @@ import { ProxyManager } from './server/proxy/proxyManager.ts';
 import { TelemetryMonitor } from './server/monitoring/telemetry.ts';
 import { createApiRouter } from './server/api/routes.ts';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function resolveDistDir(): string {
+  const candidates = [
+    path.resolve(__dirname, 'dist'),
+    path.resolve(process.cwd(), 'dist'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
+  }
+  return candidates[0];
+}
+
 async function bootstrap() {
   const env = loadEnvConfig();
+
+  if (env.isProduction || env.isRailway) {
+    if (!env.adminSecret) {
+      console.error(
+        '[AX Proxy Gateway] FATAL: ADMIN_SECRET environment variable is required in production/Railway deployments. Refusing to start to prevent unauthorized access.',
+      );
+      process.exit(1);
+    }
+    if (env.adminSecret.length < 8) {
+      console.error(
+        '[AX Proxy Gateway] FATAL: ADMIN_SECRET must be at least 8 characters (16+ random characters recommended). Refusing to start.',
+      );
+      process.exit(1);
+    }
+  } else if (!env.adminSecret) {
+    console.warn(
+      '[AX Proxy Gateway] ADMIN_SECRET is not set. Admin login and first-run setup remain locked until ADMIN_SECRET is configured.',
+    );
+  }
+
   const store = new StateStore(env);
   const state = store.getState();
+  const proxyAuth = store.getProxyAuthStatus();
+  if (proxyAuth.state === 'configured') {
+    console.log(`[AX Proxy Gateway] Proxy authentication configured (source: ${proxyAuth.source}, method: scrypt)`);
+  } else if (proxyAuth.state === 'invalid_hash') {
+    console.warn(
+      '[AX Proxy Gateway] WARNING: PROXY_PASSWORD_HASH format is invalid (expected scrypt:<salt>:<128-hex>). Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF).',
+    );
+  } else if (proxyAuth.state === 'partial') {
+    console.warn(
+      '[AX Proxy Gateway] WARNING: Proxy credentials are incomplete. Set both PROXY_USERNAME and PROXY_PASSWORD_HASH. Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF).',
+    );
+  } else {
+    console.warn(
+      '[AX Proxy Gateway] WARNING: Proxy credentials not configured. Set PROXY_USERNAME and PROXY_PASSWORD_HASH (or configure via dashboard). Proxy auth remains closed (HTTP 503 / SOCKS5 0xFF).',
+    );
+  }
+
+  const proxyPorts = [
+    { name: 'HTTP_PROXY_PORT', port: state.settings.httpProxyPort },
+    { name: 'SOCKS4_PROXY_PORT', port: state.settings.socks4ProxyPort },
+    { name: 'SOCKS5_PROXY_PORT', port: state.settings.socks5ProxyPort },
+  ];
+  const seenPorts = new Map<number, string>([[env.apiPort, 'PORT']]);
+  for (const p of proxyPorts) {
+    const existing = seenPorts.get(p.port);
+    if (existing) {
+      console.error(
+        `[AX Proxy Gateway] FATAL: ${p.name} (${p.port}) conflicts with ${existing} (${p.port}). Use distinct ports.`,
+      );
+      process.exit(1);
+    }
+    seenPorts.set(p.port, p.name);
+  }
 
   const rateLimiter = new SecurityRateLimiter(
     60_000,
@@ -64,8 +134,14 @@ async function bootstrap() {
     }),
   );
 
+  // Explicit API 404 handler so unmatched /api and /api/* never fall back to index.html
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
-  const distDir = path.resolve(process.cwd(), 'dist');
+  const distDir = resolveDistDir();
+  const indexHtmlPath = path.join(distDir, 'index.html');
 
   if (!isProd && fs.existsSync(path.resolve(process.cwd(), 'index.html'))) {
     const { createServer: createViteServer } = await import('vite');
@@ -74,15 +150,43 @@ async function bootstrap() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
+  } else if (fs.existsSync(indexHtmlPath)) {
+    console.log(`[AX Proxy Gateway] Serving frontend SPA from ${distDir}`);
+    app.use(
+      express.static(distDir, {
+        index: 'index.html',
+        fallthrough: true,
+        maxAge: '1h',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      }),
+    );
+
+    const staticAssetExt = /\.(js|mjs|css|map|png|jpg|jpeg|gif|svg|webp|ico|woff|woff2|ttf|eot|json|txt)$/i;
     app.get('*', (req, res) => {
-      if (req.path.startsWith('/api/')) {
-        res.status(404).json({ error: 'Not found' });
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API endpoint not found' });
         return;
       }
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (req.path.startsWith('/assets/') || staticAssetExt.test(req.path)) {
+        res.status(404).type('text/plain').send('Asset not found');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(indexHtmlPath, (err) => {
+        if (err && !res.headersSent) {
+          console.error('[AX Proxy Gateway] Failed to send index.html:', err.message);
+          res.status(500).type('text/plain').send('Failed to load frontend');
+        }
+      });
     });
+  } else {
+    console.error(
+      `[AX Proxy Gateway] ERROR: Built frontend not found at ${indexHtmlPath}. Run "bun run build" and verify dist/ is copied into the Docker image.`,
+    );
   }
 
   const httpServer = http.createServer(app);

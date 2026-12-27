@@ -27,7 +27,7 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ de
 
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
-  const [setupRequired, setSetupRequired] = useState(false);
+  const [adminSecretMissing, setAdminSecretMissing] = useState(false);
   const [envSecretActive, setEnvSecretActive] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
 
@@ -43,7 +43,7 @@ export default function App() {
   const checkAuth = useCallback(async () => {
     try {
       const res = await api.getAuthStatus();
-      setSetupRequired(res.setupRequired);
+      setAdminSecretMissing(res.adminSecretMissing);
       setEnvSecretActive(res.envSecretActive);
       setAuthenticated(res.authenticated);
     } catch {
@@ -185,10 +185,9 @@ export default function App() {
   if (!authenticated) {
     return (
       <AuthGate
-        setupRequired={setupRequired}
+        adminSecretMissing={adminSecretMissing}
         envSecretActive={envSecretActive}
         onAuthenticated={() => {
-          setSetupRequired(false);
           setAuthenticated(true);
         }}
       />
